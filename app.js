@@ -162,6 +162,15 @@ async function loadShiftMonth(ym) {
     rows.forEach(r => D.shifts[r.id] = r);
   } catch (e) { D.shiftErr = errText(e); } // не повторяем запрос по кругу
 }
+async function loadMonthAppts(ym) {
+  D.monthAppts = D.monthAppts || {};
+  if (D.monthAppts[ym]) return;
+  D.monthAppts[ym] = [];
+  const [y, m] = ym.split('-').map(Number);
+  try { D.monthAppts[ym] = await run(sb.from('appointments').select('member_id,day,start_min,duration,status').eq('studio_id', A.studio.id).gte('day', ym + '-01').lte('day', iso(new Date(y, m, 0))).neq('status', 'cancelled').limit(5000)); } catch (e) { }
+}
+// время работы по записям (если смена не задана): с начала первой до конца последней записи
+const busyOf = (mid, day) => { const l = (D.monthAppts?.[day.slice(0, 7)] || []).filter(a => a.member_id === mid && a.day === day); if (!l.length) return null; return { start_min: Math.min(...l.map(a => a.start_min)), end_min: Math.max(...l.map(a => a.start_min + a.duration)), n: l.length }; };
 const shiftOf = (mid, day) => Object.values(D.shifts).find(x => x.member_id === mid && x.day === day);
 function subscribe(id) {
   const apply = (table, key) => p => {
@@ -557,6 +566,9 @@ async function goDate(s) {
 
 /* ================= ОБРАБОТКА НАЖАТИЙ ================= */
 let tx = null;
+let mx = null;
+document.addEventListener('touchstart', e => { if (e.target.closest('#mstrip')) mx = e.touches[0].clientX; }, { passive: true });
+document.addEventListener('touchend', e => { if (mx === null) return; const dx = e.changedTouches[0].clientX - mx; mx = null; if (Math.abs(dx) > 50) { const [yy, mm] = UI.sm.split('-').map(Number); UI.sm = iso(new Date(yy, mm - 1 + (dx < 0 ? 1 : -1), 1)).slice(0, 7); UI.gx = null; render(); } }, { passive: true });
 document.addEventListener('touchstart', e => { if (e.target.closest('#week')) tx = e.touches[0].clientX; }, { passive: true });
 document.addEventListener('touchend', e => { if (tx === null) return; const dx = e.changedTouches[0].clientX - tx; tx = null; if (Math.abs(dx) > 50) goDate(addDays(UI.date, dx < 0 ? 7 : -7)); }, { passive: true });
 
@@ -570,7 +582,8 @@ document.addEventListener('click', async e => {
   const au = t.closest('[data-auth]'); if (au) { UI.authMode = au.dataset.auth; UI.authErr = ''; UI.authMsg = ''; render(); return; }
   const tb = t.closest('[data-tab]'); if (tb) { UI.tab = tb.dataset.tab; UI.q = ''; if (UI.tab === 'notif') { markSeen(); notifRows = null; } if (UI.tab === 'report') reportRows = null; render(); window.scrollTo(0, 0); return; }
   const dy = t.closest('[data-day]'); if (dy) { goDate(dy.dataset.day); return; }
-  const mn = t.closest('[data-month]'); if (mn) { UI.sm = mn.dataset.month; render(); return; }
+  const mn = t.closest('[data-month]'); if (mn) { UI.sm = mn.dataset.month; UI.gx = null; render(); return; }
+  const msh = t.closest('[data-mshift]'); if (msh) { const [yy, mm] = UI.sm.split('-').map(Number); UI.sm = iso(new Date(yy, mm - 1 + +msh.dataset.mshift, 1)).slice(0, 7); UI.gx = null; render(); return; }
   const sc = t.closest('[data-shift]'); if (sc) { const [mid, d] = sc.dataset.shift.split('|'); shiftForm(mid, d); return; }
   const cm = t.closest('[data-cmenu]'); if (cm) { clientMenu(D.clients[cm.dataset.cmenu]); return; }
   const stu = t.closest('[data-studio]'); if (stu) { openStudio(stu.dataset.studio); return; }
@@ -707,6 +720,7 @@ function apptForm(a) {
       const row = { studio_id: st.id, client_id: clientId, member_id: $('aM').value, day: $('aD').value, start_min: +$('aT').value, duration: +$('aDur').value || 30, price: +$('aP').value || 0, service_ids: [...sel], status: $('aS').value, note: $('aN').value.trim() };
       const r = isNew ? await run(sb.from('appointments').insert(row).select().single()) : await run(sb.from('appointments').update(row).eq('id', a.id).select().single());
       if (r.day >= D.range && r.day <= addDays(D.range, 6)) D.appts[r.id] = r; else delete D.appts[r.id];
+      if (D.monthAppts) { delete D.monthAppts[r.day.slice(0, 7)]; }
       closeModal(); render(); toast(isNew ? 'Клиент записан' : 'Сохранено');
     } catch (e) { const b = $('aSave'); if (b) b.disabled = false; }
   };
@@ -718,7 +732,7 @@ const MONTHS = ['янв', 'февр', 'март', 'апр', 'май', 'июнь'
 const DOW2 = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
 function vSchedule() {
   const ym = UI.sm || today().slice(0, 7); UI.sm = ym;
-  if (!D.shiftMonths.has(ym)) { loadShiftMonth(ym).then(() => { if (UI.tab === 'schedule') render(); }); }
+  if (!D.shiftMonths.has(ym) || !D.monthAppts?.[ym]) { Promise.all([loadShiftMonth(ym), loadMonthAppts(ym)]).then(() => { if (UI.tab === 'schedule') render(); }); }
   const [y, mo] = ym.split('-').map(Number), n = new Date(y, mo, 0).getDate();
   const days = [...Array(n)].map((_, i) => ym + '-' + pad(i + 1));
   const ms = journalMembers().length ? membersSorted().filter(m => m.in_journal) : [];
@@ -726,11 +740,13 @@ function vSchedule() {
   const edit = UI.sEdit && canManage();
   if (D.shiftErr) return `<div class="card empty"><b>График не загрузился</b>${esc(D.shiftErr)}<br>Проверьте, что в Supabase выполнен <b>005_schedule.sql</b>, и обновите страницу.</div>`;
   const filled = Object.values(D.shifts).some(x => x.day.startsWith(ym));
-  const hint = filled || edit ? '' : `<div class="okbox" style="margin-bottom:10px">График на ${MONTHS[mo - 1]} ${y} пока не заполнен. ${canManage() ? 'Нажмите <b>«Редактировать график»</b> внизу, затем на клетку мастера — можно сразу заполнить весь месяц.' : 'Его заполняет главный студии.'}</div>`;
+  const hasBusy = (D.monthAppts?.[ym] || []).length > 0;
+  const hint = edit ? '' : !filled && hasBusy ? `<p class="muted" style="font-size:12px;margin:0 4px 8px">Серым — смены по графику, <span style="color:#1f7a37">зелёным</span> — рабочее время по записям (если смена не задана).</p>`
+    : !filled ? `<div class="okbox" style="margin-bottom:10px">На ${MONTHS[mo - 1]} ${y} нет ни смен, ни записей. ${canManage() ? 'Нажмите <b>«Редактировать график»</b>, чтобы задать смены.' : ''}</div>` : '';
   const head = days.map(d => { const dt = parseISO(d); return `<div class="gd ${d === today() ? 'tdy' : ''} ${dt.getDay() === 0 ? 'sun' : ''}"><b>${dt.getDate()}</b><small>${DOW2[dt.getDay()]}</small></div>`; }).join('');
   const rows = ms.map(m => `<div class="grow"><div class="gname">${avatar(m, 40)}<small>${esc(m.name.split(' ')[0])}</small></div>${days.map(d => {
-    const sh = shiftOf(m.id, d);
-    return `<div class="gc ${edit ? 'ed' : ''}" ${edit ? `data-shift="${m.id}|${d}"` : `data-cell="${m.id}|${d}"`}>${sh ? `<span>${hm(sh.start_min)}-<br>${hm(sh.end_min)}</span>` : (edit ? '<i>+</i>' : '')}</div>`;
+    const sh = shiftOf(m.id, d), bz = sh ? null : busyOf(m.id, d);
+    return `<div class="gc ${edit ? 'ed' : ''}" ${edit ? `data-shift="${m.id}|${d}"` : `data-cell="${m.id}|${d}"`}>${sh ? `<span>${hm(sh.start_min)}-<br>${hm(sh.end_min)}</span>` : bz ? `<span class="bz">${hm(bz.start_min)}-<br>${hm(Math.min(bz.end_min, 1440))}</span>` : (edit ? '<i>+</i>' : '')}</div>`;
   }).join('')}</div>`).join('');
   setTimeout(() => {
     const g = $('grid'); if (!g || g.dataset.done) return; g.dataset.done = 1;
@@ -743,12 +759,13 @@ function vSchedule() {
     ${monthStrip()}<div style="height:90px"></div>`;
 }
 function monthStrip() {
-  const t = new Date(); let h = '';
-  for (let i = -1; i < 5; i++) {
-    const d = new Date(t.getFullYear(), t.getMonth() + i, 1), ym = iso(d).slice(0, 7);
+  const [sy, sm] = UI.sm.split('-').map(Number); let h = `<button data-mshift="-1" aria-label="Назад" style="flex:0 0 34px"><b style="font-size:20px">‹</b></button>`;
+  for (let i = -2; i <= 2; i++) {
+    const d = new Date(sy, sm - 1 + i, 1), ym = iso(d).slice(0, 7);
     h += `<button data-month="${ym}" class="${ym === UI.sm ? 'sel' : ''}"><b style="font-size:16px">${MONTHS[d.getMonth()]}</b>${ym === UI.sm ? `<small style="font-size:11px">${d.getFullYear()}</small>` : ''}</button>`;
   }
-  return `<div class="week mstrip">${h}</div>`;
+  h += `<button data-mshift="1" aria-label="Вперёд" style="flex:0 0 34px"><b style="font-size:20px">›</b></button>`;
+  return `<div class="week mstrip" id="mstrip">${h}</div>`;
 }
 function shiftForm(mid, day) {
   const m = D.members[mid], sh = shiftOf(mid, day), st = A.studio, dt = parseISO(day);
@@ -1151,6 +1168,7 @@ async function runYcRecords(rows, st) {
     await run(sb.from('appointments').upsert(appts.slice(i, i + 500), { onConflict: 'studio_id,ext_id', ignoreDuplicates: true }));
     done += Math.min(500, appts.length - i);
   }
+  D.monthAppts = {};
   await loadWeek(true);
   const fut = appts.filter(a => a.day >= td).length;
   st.innerHTML = `<div class="okbox">Готово! Записей обработано: <b>${appts.length}</b> (будущих: <b>${fut}</b>). Новых сотрудников: <b>${newStaff.length}</b>, услуг: <b>${svcs.size}</b>, клиентов: <b>${nc.length}</b>.<br>Длительность в выгрузке YClients не указана — поставлено по 1 часу на услугу, поправьте при необходимости. Длительность услуг можно задать в «Ещё → Услуги».</div>`;
