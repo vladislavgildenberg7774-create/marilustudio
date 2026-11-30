@@ -160,7 +160,7 @@ async function loadShiftMonth(ym) {
   try {
     const rows = await run(sb.from('shifts').select('*').eq('studio_id', A.studio.id).gte('day', from).lte('day', to));
     rows.forEach(r => D.shifts[r.id] = r);
-  } catch (e) { D.shiftMonths.delete(ym); }
+  } catch (e) { D.shiftErr = errText(e); } // не повторяем запрос по кругу
 }
 const shiftOf = (mid, day) => Object.values(D.shifts).find(x => x.member_id === mid && x.day === day);
 function subscribe(id) {
@@ -724,6 +724,9 @@ function vSchedule() {
   const ms = journalMembers().length ? membersSorted().filter(m => m.in_journal) : [];
   if (!ms.length) return `<div class="card empty"><b>Нет сотрудников в журнале</b>${canManage() ? 'Добавьте их в «Ещё» → «Сотрудники».' : ''}</div>` + monthStrip();
   const edit = UI.sEdit && canManage();
+  if (D.shiftErr) return `<div class="card empty"><b>График не загрузился</b>${esc(D.shiftErr)}<br>Проверьте, что в Supabase выполнен <b>005_schedule.sql</b>, и обновите страницу.</div>`;
+  const filled = Object.values(D.shifts).some(x => x.day.startsWith(ym));
+  const hint = filled || edit ? '' : `<div class="okbox" style="margin-bottom:10px">График на ${MONTHS[mo - 1]} ${y} пока не заполнен. ${canManage() ? 'Нажмите <b>«Редактировать график»</b> внизу, затем на клетку мастера — можно сразу заполнить весь месяц.' : 'Его заполняет главный студии.'}</div>`;
   const head = days.map(d => { const dt = parseISO(d); return `<div class="gd ${d === today() ? 'tdy' : ''} ${dt.getDay() === 0 ? 'sun' : ''}"><b>${dt.getDate()}</b><small>${DOW2[dt.getDay()]}</small></div>`; }).join('');
   const rows = ms.map(m => `<div class="grow"><div class="gname">${avatar(m, 40)}<small>${esc(m.name.split(' ')[0])}</small></div>${days.map(d => {
     const sh = shiftOf(m.id, d);
@@ -735,7 +738,7 @@ function vSchedule() {
     else if (ym === today().slice(0, 7)) { const t = g.querySelector('.gd.tdy'); if (t) g.scrollLeft = t.offsetLeft - 66 - 4; }
     g.onscroll = () => { UI.gx = [ym, g.scrollLeft]; };
   });
-  return `<div class="gwrap"><div class="grid" id="grid"><div class="grow ghead"><div class="gname"></div>${head}</div>${rows}</div></div>
+  return hint + `<div class="gwrap"><div class="grid" id="grid"><div class="grow ghead"><div class="gname"></div>${head}</div>${rows}</div></div>
     ${canManage() ? `<button class="btn ${edit ? '' : 'pri'} wide" data-act="sEdit" style="margin-top:12px;font-size:16px;padding:13px">${edit ? 'Готово' : 'Редактировать график'}</button>${edit ? '<p class="muted" style="font-size:13px;margin:8px 4px 0;text-align:center">Нажмите на клетку, чтобы задать смену или выходной</p>' : ''}` : ''}
     ${monthStrip()}<div style="height:90px"></div>`;
 }
