@@ -466,7 +466,7 @@ function avatar(m, size) {
 }
 function svcNames(a) { return (a.service_ids || []).map(id => D.services[id]?.name).filter(Boolean).join(', '); }
 function isNewClient(a) {
-  if (!a.client_id) return true;
+  if (!a.client_id) return false;
   if (D.returning.has(a.client_id)) return false;
   if ((D.clients[a.client_id]?.hist_visits || 0) > 0) return false;
   return !arr('appts').some(o => o.id !== a.id && o.client_id === a.client_id && o.status !== 'cancelled' && (o.day + pad(o.start_min)) < (a.day + pad(a.start_min)));
@@ -507,7 +507,7 @@ function vJournal() {
       return `<div class="appt s-${a.status}" data-appt="${a.id}" style="top:${top}px;height:${h}px;left:calc(${w * a._l}% + 3px);width:calc(${w}% - 6px)">
         <div class="ah"><span>${hm(a.start_min)}&thinsp;–&thinsp;${hm(a.start_min + a.duration)}</span>${clockSvg(hdrColor(a.status))}</div>
         <div class="ab">${isNew ? '<span class="new">New</span>' : ''}
-          <div>${esc(c?.name || 'Клиент')}</div>${c?.phone ? `<div>${esc(c.phone)}</div>` : ''}${svcNames(a) ? `<div>${esc(svcNames(a))}</div>` : ''}${a.note ? `<div>${esc(a.note)}</div>` : ''}</div></div>`;
+          <div>${c ? esc(c.name) : a.note ? '<b>' + esc(a.note.split('\n')[0]) + '</b>' : 'Клиент'}</div>${c?.phone ? `<div>${esc(c.phone)}</div>` : ''}${svcNames(a) ? `<div>${esc(svcNames(a))}</div>` : ''}${a.note ? `<div>${esc(a.note)}</div>` : ''}</div></div>`;
     }).join('');
     const nl = UI.date === today() && nowY > 0 && nowY < H ? `<div class="nowline" style="top:${nowY}px"></div>` : '';
     // нерабочее время по графику — серой штриховкой (только если у сотрудника заполнен график)
@@ -994,7 +994,8 @@ async function loyaltySheet(c) {
   const { data } = await sb.from('appointments').select('day,status,price').eq('client_id', c.id).order('day', { ascending: false }).limit(1000);
   if (!document.querySelector('#modal .ov')) return;
   const l = data || [], doneApp = l.filter(a => a.status === 'done');
-  const visits = doneApp.length + (+c.hist_visits || 0), sum = doneApp.reduce((t, a) => t + (+a.price || 0), 0) + (+c.hist_spent || 0);
+  const after = c.last_visit ? doneApp.filter(a => a.day > c.last_visit) : doneApp; // история из YClients уже включает визиты до last_visit
+  const visits = after.length + (+c.hist_visits || 0), sum = after.reduce((t, a) => t + (+a.price || 0), 0) + (+c.hist_spent || 0);
   const lastDay = [doneApp[0]?.day, c.last_visit].filter(Boolean).sort().pop();
   const firstDay = [doneApp[doneApp.length - 1]?.day, c.first_visit].filter(Boolean).sort()[0];
   const done = { length: visits };
@@ -1060,10 +1061,103 @@ async function runYcImport(rows, st) {
   st.innerHTML = `<div class="okbox">Готово! Новых клиентов: <b>${ins.length}</b>, обновлено: <b>${upd.length}</b>.</div>`;
   render();
 }
+/* ===== Импорт записей из YClients ===== */
+function importYcRecords() {
+  openModal(`<h3>Импорт записей из YClients</h3>
+    <p class="muted" style="font-size:14px">В YClients: <b>Обзор → Записи</b> → период → <b>Выгрузить в Excel</b>. Выберите файл. Мастера и услуги, которых нет, создадутся сами. Повторный импорт не задваивает записи. Пуши при импорте не отправляются.</p>
+    <label class="btn pri wide" style="display:block;text-align:center">Выбрать файл<input type="file" accept=".xls,.xlsx,.csv" id="yrIn" hidden></label>
+    <div id="yrSt" style="margin-top:12px"></div>
+    <div class="actions"><span class="sp"></span><button class="btn ghost" data-close>Закрыть</button></div>`);
+  $('yrIn').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const st = $('yrSt'); st.innerHTML = '<div class="okbox">Читаю файл…</div>';
+    try {
+      const XLSX = await import('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm');
+      const wb = XLSX.read(await f.arrayBuffer(), { type: 'array', raw: false });
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '', raw: false });
+      closeChannel();
+      try { await runYcRecords(rows, st); } finally { subscribe(A.studio.id); }
+    } catch (err) { st.innerHTML = `<div class="err">${esc(errText(err))}</div>`; }
+  };
+}
+async function runYcRecords(rows, st) {
+  const h1 = (rows[0] || []).map(x => String(x).trim().toLowerCase());
+  const at = (name) => h1.findIndex(x => x.startsWith(name));
+  const P = { staff: at('сотрудник'), client: at('клиент'), time: at('время визита'), created: at('создал'), status: at('статус'), info: at('информация'), svc: at('услуги'), comment: at('комментарий') };
+  if (P.staff < 0 || P.client < 0 || P.time < 0 || P.svc < 0) { st.innerHTML = '<div class="err">Это не похоже на выгрузку записей YClients (нет колонок «Сотрудник», «Клиент», «Время визита», «Услуги»).</div>'; return; }
+  const v = (r, i) => i < 0 ? '' : String(r[i] ?? '').trim();
+  // 1) собрать визиты (строка без сотрудника — доп. услуга к предыдущему визиту)
+  const visits = []; let cur = null;
+  for (const r of rows.slice(2)) {
+    const staff = v(r, P.staff), svcName = v(r, P.svc + 1);
+    if (!staff && cur && svcName) { cur.services.push({ cat: v(r, P.svc), name: svcName, price: ycNum(v(r, P.svc + 3) || v(r, P.svc + 2)) }); continue; }
+    if (!staff) continue;
+    const time = v(r, P.time).match(/(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})/) || (() => { const m = v(r, P.time).match(/(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2})/); return m ? [0, `${m[3]}-${m[2]}-${m[1]}`, m[4], m[5]] : null; })();
+    if (!time) { cur = null; continue; }
+    cur = { staff, spec: v(r, P.staff + 1), cname: v(r, P.client), phone: normPhone(v(r, P.client + 1)), day: time[1], start: +time[2] * 60 + +time[3],
+      created: v(r, P.created + 1), status: v(r, P.status).toLowerCase(), deleted: /удал/i.test(v(r, P.info)), note: v(r, P.comment),
+      services: svcName ? [{ cat: v(r, P.svc), name: svcName, price: ycNum(v(r, P.svc + 3) || v(r, P.svc + 2)) }] : [] };
+    visits.push(cur);
+  }
+  const td = today();
+  const keep = visits.filter(x => !x.deleted && (x.phone || x.cname || (x.day >= td && x.note)));
+  if (!keep.length) { st.innerHTML = '<div class="err">В файле нет записей для импорта.</div>'; return; }
+  const say = t => st.innerHTML = `<div class="okbox">${t}</div>`;
+  // 2) сотрудники
+  const norm = t => t.toLowerCase().replace(/\s+/g, ' ').trim();
+  const mByName = new Map(arr('members').map(m => [norm(m.name), m]));
+  const newStaff = [...new Map(keep.filter(x => !mByName.has(norm(x.staff))).map(x => [norm(x.staff), x])).values()];
+  if (arr('members').length + newStaff.length > A.studio.max_members) {
+    st.innerHTML = `<div class="err">Нужно добавить сотрудников: ${newStaff.length} (${esc(newStaff.map(x => x.staff).join(', '))}), а лимит студии — ${A.studio.max_members}, уже занято ${arr('members').length}. ${isSuper() ? 'Увеличьте лимит в админ-панели → «Изменить» (до 30) и повторите.' : 'Попросите администратора MariluStudio увеличить лимит.'}</div>`; return;
+  }
+  const recent = new Set(keep.filter(x => x.day >= addDays(td, -60)).map(x => norm(x.staff)));
+  let k = 0;
+  for (const x of newStaff) {
+    say(`Добавляю сотрудников… ${++k}/${newStaff.length}`);
+    const slug = Math.random().toString(36).slice(2, 8);
+    const m = await run(sb.from('members').insert({ studio_id: A.studio.id, name: x.staff, position: x.spec || null, role: 'master', email: `import-${slug}@marilu.local`, in_journal: recent.has(norm(x.staff)), color: COLORS[(arr('members').length) % COLORS.length], sort: arr('members').length }).select().single());
+    D.members[m.id] = m; mByName.set(norm(m.name), m);
+  }
+  // 3) услуги
+  const sByName = new Map(arr('services').map(x => [norm(x.name), x]));
+  const svcs = new Map(); keep.forEach(x => x.services.forEach(s2 => { if (!sByName.has(norm(s2.name)) && !svcs.has(norm(s2.name))) svcs.set(norm(s2.name), s2); }));
+  if (svcs.size) {
+    say(`Добавляю услуги: ${svcs.size}…`);
+    const r = await run(sb.from('services').insert([...svcs.values()].map(s2 => ({ studio_id: A.studio.id, name: s2.name, category: s2.cat || null, duration: 60, price: s2.price || 0 }))).select());
+    r.forEach(x => { D.services[x.id] = x; sByName.set(norm(x.name), x); });
+  }
+  // 4) клиенты
+  const cByPhone = new Map(arr('clients').map(c => [String(c.phone || '').replace(/\D/g, '').slice(-10), c]).filter(([kk]) => kk.length === 10));
+  const newC = new Map(); keep.forEach(x => { const kk = x.phone.replace(/\D/g, '').slice(-10); if (kk.length === 10 && !cByPhone.has(kk) && !newC.has(kk)) newC.set(kk, { studio_id: A.studio.id, name: x.cname || x.phone, phone: x.phone }); });
+  const nc = [...newC.values()];
+  for (let i = 0; i < nc.length; i += 500) { say(`Добавляю клиентов… ${i}/${nc.length}`); const r = await run(sb.from('clients').insert(nc.slice(i, i + 500)).select()); r.forEach(c => { D.clients[c.id] = c; cByPhone.set(String(c.phone).replace(/\D/g, '').slice(-10), c); }); }
+  // 5) записи
+  const appts = keep.map(x => {
+    const c = cByPhone.get(x.phone.replace(/\D/g, '').slice(-10));
+    const ids = x.services.map(s2 => sByName.get(norm(s2.name))?.id).filter(Boolean);
+    const price = x.services.reduce((t, s2) => t + (s2.price || 0), 0);
+    const past = x.day < td;
+    const status = /не пришёл|не пришел/.test(x.status) ? 'noshow' : /пришёл|пришел/.test(x.status) ? 'done' : /подтвердил/.test(x.status) ? 'confirmed' : past ? 'done' : 'booked';
+    return { studio_id: A.studio.id, member_id: mByName.get(norm(x.staff))?.id || null, client_id: c?.id || null, day: x.day, start_min: Math.min(x.start, 1439),
+      duration: Math.max(60, 60 * x.services.length), price, service_ids: ids, status, note: (!c && !x.cname ? x.note : x.note) || null,
+      ext_id: ['yc', x.staff, x.day, x.start, x.phone || x.cname || '-', x.created].join('|') };
+  });
+  let done = 0;
+  for (let i = 0; i < appts.length; i += 500) {
+    say(`Загружаю записи… ${done}/${appts.length}`);
+    await run(sb.from('appointments').upsert(appts.slice(i, i + 500), { onConflict: 'studio_id,ext_id', ignoreDuplicates: true }));
+    done += Math.min(500, appts.length - i);
+  }
+  await loadWeek(true);
+  const fut = appts.filter(a => a.day >= td).length;
+  st.innerHTML = `<div class="okbox">Готово! Записей обработано: <b>${appts.length}</b> (будущих: <b>${fut}</b>). Новых сотрудников: <b>${newStaff.length}</b>, услуг: <b>${svcs.size}</b>, клиентов: <b>${nc.length}</b>.<br>Длительность в выгрузке YClients не указана — поставлено по 1 часу на услугу, поправьте при необходимости. Длительность услуг можно задать в «Ещё → Услуги».</div>`;
+  render();
+}
 function clientsMenu() {
   openModal(`<div class="sgroup">${sheetItem('book', 'Сохранить в телефонную книгу', 'id="cxSave"')}${canBook() ? sheetItem('user', 'Добавить из телефонной книги', 'id="cxAdd"') : ''}</div>
-    ${canManage() ? `<div class="sgroup">${sheetItem('card', 'Импорт из YClients (Excel)', 'id="cxYc"')}</div>` : ''}`);
+    ${canManage() ? `<div class="sgroup">${sheetItem('card', 'Импорт клиентов из YClients', 'id="cxYc"')}${sheetItem('clock2', 'Импорт записей из YClients', 'id="cxYr"')}</div>` : ''}`);
   const yc = $('cxYc'); if (yc) yc.onclick = importYcSheet;
+  const yr = $('cxYr'); if (yr) yr.onclick = importYcRecords;
   $('cxSave').onclick = () => {
     const vcf = arr('clients').filter(c => c.phone).map(c => `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${c.name.replace(/[,;\\]/g, ' ')}\r\nN:;${c.name.replace(/[,;\\]/g, ' ')};;;\r\nTEL;TYPE=CELL:${c.phone}\r\nNOTE:MariluStudio\r\nEND:VCARD`).join('\r\n');
     if (!vcf) { toast('Нет клиентов с телефоном'); return; }
