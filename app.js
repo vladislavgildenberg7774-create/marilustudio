@@ -114,7 +114,7 @@ async function openStudio(id) {
     const [ms, sv, cl] = await Promise.all([
       run(sb.from('members').select('*').eq('studio_id', id)),
       run(sb.from('services').select('*').eq('studio_id', id)),
-      run(sb.from('clients').select('*').eq('studio_id', id).order('name').limit(5000)),
+      loadAllClients(id),
     ]);
     ms.forEach(r => D.members[r.id] = r); sv.forEach(r => D.services[r.id] = r); cl.forEach(r => D.clients[r.id] = r);
     await loadWeek(true);
@@ -125,6 +125,15 @@ async function openStudio(id) {
   }
 }
 
+async function loadAllClients(id) {
+  const out = [];
+  for (let from = 0; ; from += 1000) {
+    const part = await run(sb.from('clients').select('*').eq('studio_id', id).order('id').range(from, from + 999));
+    out.push(...part);
+    if (part.length < 1000) break;
+  }
+  return out;
+}
 async function loadWeek(force) {
   const from = monday(UI.date), to = addDays(from, 6);
   if (!force && D.range === from) return;
@@ -459,6 +468,7 @@ function svcNames(a) { return (a.service_ids || []).map(id => D.services[id]?.na
 function isNewClient(a) {
   if (!a.client_id) return true;
   if (D.returning.has(a.client_id)) return false;
+  if ((D.clients[a.client_id]?.hist_visits || 0) > 0) return false;
   return !arr('appts').some(o => o.id !== a.id && o.client_id === a.client_id && o.status !== 'cancelled' && (o.day + pad(o.start_min)) < (a.day + pad(a.start_min)));
 }
 function layout(list) {
@@ -983,7 +993,11 @@ async function loyaltySheet(c) {
   openModal(`<div class="shead"><button class="ficon" data-close style="font-size:22px">✕</button><b>Лояльность: ${esc(c.name)}</b></div><div class="empty">Загрузка…</div>`);
   const { data } = await sb.from('appointments').select('day,status,price').eq('client_id', c.id).order('day', { ascending: false }).limit(1000);
   if (!document.querySelector('#modal .ov')) return;
-  const l = data || [], done = l.filter(a => a.status === 'done'), sum = done.reduce((t, a) => t + (+a.price || 0), 0);
+  const l = data || [], doneApp = l.filter(a => a.status === 'done');
+  const visits = doneApp.length + (+c.hist_visits || 0), sum = doneApp.reduce((t, a) => t + (+a.price || 0), 0) + (+c.hist_spent || 0);
+  const lastDay = [doneApp[0]?.day, c.last_visit].filter(Boolean).sort().pop();
+  const firstDay = [doneApp[doneApp.length - 1]?.day, c.first_visit].filter(Boolean).sort()[0];
+  const done = { length: visits };
   const showMoney = isSuper() || A.role === 'owner';
   const lvl = done.length >= 10 ? ['🥇 Постоянный клиент', '#e8a800'] : done.length >= 3 ? ['🥈 Возвращается', '#7c8696'] : done.length ? ['🥉 Новый клиент', '#b87333'] : ['Ещё не было визитов', '#8a8f98'];
   const next = l.filter(a => a.day >= today() && !['cancelled', 'noshow', 'done'].includes(a.status)).pop();
@@ -993,13 +1007,63 @@ async function loyaltySheet(c) {
       <div class="stat"><small>Визитов</small><b>${done.length}</b></div>
       <div class="stat"><small>Не пришёл</small><b style="color:#d4291a">${l.filter(a => a.status === 'noshow').length}</b></div>
       ${showMoney ? `<div class="stat"><small>Потратил всего</small><b>${money(sum)}</b></div><div class="stat"><small>Средний чек</small><b>${money(done.length ? sum / done.length : 0)}</b></div>` : ''}
-      <div class="stat"><small>Последний визит</small><b style="font-size:17px">${done[0] ? fmtShort(done[0].day) : '—'}</b></div>
+      <div class="stat"><small>Первый визит</small><b style="font-size:17px">${firstDay ? parseISO(firstDay).toLocaleDateString('ru-RU') : '—'}</b></div>
+      <div class="stat"><small>Последний визит</small><b style="font-size:17px">${lastDay ? parseISO(lastDay).toLocaleDateString('ru-RU') : '—'}</b></div>
+      <div class="stat"><small>Скидка</small><b>${+c.discount || 0} %</b></div>
       <div class="stat"><small>Следующая запись</small><b style="font-size:17px">${next ? fmtShort(next.day) : '—'}</b></div>
     </div>
+    ${c.hist_visits ? `<p class="muted" style="font-size:12px">Учтена история из YClients: ${c.hist_visits} виз.${showMoney ? ', ' + money(c.hist_spent) : ''}</p>` : ''}
     <div class="actions"><span class="sp"></span><button class="btn ghost" data-close>Закрыть</button></div>`);
 }
+/* ===== Импорт клиентов из YClients (Excel) ===== */
+function importYcSheet() {
+  openModal(`<h3>Импорт из YClients</h3>
+    <p class="muted" style="font-size:14px">В YClients: <b>Клиенты → Клиентская база → Выгрузить в Excel</b>. Выберите этот файл (.xls, .xlsx или .csv). Клиенты с уже существующим номером не задвоятся — у них обновятся визиты и суммы.</p>
+    <label class="btn pri wide" style="display:block;text-align:center">Выбрать файл<input type="file" accept=".xls,.xlsx,.csv" id="ycIn" hidden></label>
+    <div id="ycSt" style="margin-top:12px"></div>
+    <div class="actions"><span class="sp"></span><button class="btn ghost" data-close>Закрыть</button></div>`);
+  $('ycIn').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const st = $('ycSt'); st.innerHTML = '<div class="okbox">Читаю файл…</div>';
+    try {
+      const XLSX = await import('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm');
+      const wb = XLSX.read(await f.arrayBuffer(), { type: 'array', cellDates: false, raw: false });
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '', raw: false });
+      await runYcImport(rows, st);
+    } catch (err) { st.innerHTML = `<div class="err">Не удалось прочитать файл: ${esc(err.message || err)}</div>`; }
+  };
+}
+const normPhone = p => { let d = String(p || '').replace(/\D/g, ''); if (d.length === 11 && d[0] === '8') d = '7' + d.slice(1); if (d.length === 10) d = '7' + d; return d ? '+' + d : ''; };
+const ycDate = v => { const m = String(v || '').match(/(\d{4})-(\d{2})-(\d{2})|(\d{2})\.(\d{2})\.(\d{4})/); return !m ? null : m[1] ? `${m[1]}-${m[2]}-${m[3]}` : `${m[6]}-${m[5]}-${m[4]}`; };
+const ycNum = v => +String(v || '0').replace(/[^\d.,-]/g, '').replace(',', '.') || 0;
+async function runYcImport(rows, st) {
+  const pick = (r, ...keys) => { for (const k of keys) { const kk = Object.keys(r).find(x => x.trim().toLowerCase().startsWith(k)); if (kk && r[kk] !== '') return r[kk]; } return ''; };
+  const byPhone = new Map(arr('clients').map(c => [String(c.phone || '').replace(/\D/g, '').slice(-10), c]).filter(([k]) => k.length === 10));
+  const ins = [], upd = [], seen = new Set();
+  for (const r of rows) {
+    const name = String(pick(r, 'имя', 'клиент', 'фио')).trim(), phone = normPhone(pick(r, 'телефон'));
+    if (!name && !phone) continue;
+    const key = phone.replace(/\D/g, '').slice(-10);
+    if (key.length === 10) { if (seen.has(key)) continue; seen.add(key); }
+    const row = { name: name || phone, phone, email: String(pick(r, 'email', 'e-mail')).trim() || null,
+      note: String(pick(r, 'комментарий')).trim() || null, discount: ycNum(pick(r, 'скидка')),
+      hist_visits: Math.round(ycNum(pick(r, 'количество посещений', 'визиты'))), hist_spent: ycNum(pick(r, 'потратил', 'продано')),
+      first_visit: ycDate(pick(r, 'первый визит')), last_visit: ycDate(pick(r, 'последний визит')) };
+    const ex = key.length === 10 && byPhone.get(key);
+    if (ex) upd.push({ ...row, id: ex.id, name: ex.name || row.name, note: ex.note || row.note }); else ins.push({ ...row, studio_id: A.studio.id });
+  }
+  if (!ins.length && !upd.length) { st.innerHTML = '<div class="err">В файле не найдено клиентов. Нужны колонки «Имя» и «Телефон».</div>'; return; }
+  let done = 0; const total = ins.length + upd.length;
+  const prog = () => st.innerHTML = `<div class="okbox">Загружаю: ${done} из ${total}…</div>`; prog();
+  for (let i = 0; i < ins.length; i += 500) { const r = await run(sb.from('clients').insert(ins.slice(i, i + 500)).select()); r.forEach(c => D.clients[c.id] = c); done += r.length; prog(); }
+  for (let i = 0; i < upd.length; i += 500) { const part = upd.slice(i, i + 500).map(u => ({ ...u, studio_id: A.studio.id })); const r = await run(sb.from('clients').upsert(part).select()); r.forEach(c => D.clients[c.id] = c); done += r.length; prog(); }
+  st.innerHTML = `<div class="okbox">Готово! Новых клиентов: <b>${ins.length}</b>, обновлено: <b>${upd.length}</b>.</div>`;
+  render();
+}
 function clientsMenu() {
-  openModal(`<div class="sgroup">${sheetItem('book', 'Сохранить в телефонную книгу', 'id="cxSave"')}${canBook() ? sheetItem('user', 'Добавить из телефонной книги', 'id="cxAdd"') : ''}</div>`);
+  openModal(`<div class="sgroup">${sheetItem('book', 'Сохранить в телефонную книгу', 'id="cxSave"')}${canBook() ? sheetItem('user', 'Добавить из телефонной книги', 'id="cxAdd"') : ''}</div>
+    ${canManage() ? `<div class="sgroup">${sheetItem('card', 'Импорт из YClients (Excel)', 'id="cxYc"')}</div>` : ''}`);
+  const yc = $('cxYc'); if (yc) yc.onclick = importYcSheet;
   $('cxSave').onclick = () => {
     const vcf = arr('clients').filter(c => c.phone).map(c => `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${c.name.replace(/[,;\\]/g, ' ')}\r\nN:;${c.name.replace(/[,;\\]/g, ' ')};;;\r\nTEL;TYPE=CELL:${c.phone}\r\nNOTE:MariluStudio\r\nEND:VCARD`).join('\r\n');
     if (!vcf) { toast('Нет клиентов с телефоном'); return; }
